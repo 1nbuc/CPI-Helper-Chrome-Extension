@@ -43,13 +43,8 @@
     loadError: null,
     loadedAt: 0,
     run: 0,
-    timer: null,
-    autoRefresh: 0,
     stuckMinutes: DEFAULT_STUCK_MINUTES,
     payload: null,
-    lastBackgroundCheck: 0,
-    backgroundRunning: false,
-    notified: {},
     headSeen: {},
   };
 
@@ -551,12 +546,12 @@
 
   async function fetchOverview(alsoLoad, onQueues, onDetail) {
     const queues = await fetchQueues();
-    if (onQueues) onQueues(queues);
+    onQueues(queues);
     const details = {};
     const wanted = queues.filter((queue) => (queue.exclusive === true && queue.entries > 0) || alsoLoad.includes(queue.name));
     await mapLimit(wanted, PARALLEL_CALLS, async (queue) => {
       details[queue.name] = await fetchDetail(queue);
-      if (onDetail) onDetail(queue, details[queue.name]);
+      onDetail(queue, details[queue.name]);
     });
     trackHeads(queues, details);
     return { queues, details };
@@ -751,8 +746,6 @@
     setTimeout(() => URL.revokeObjectURL(link.href), 10000);
   }
 
-  const monitorOpen = () => !!state.root && state.root.isConnected && !!state.root.closest(".visible");
-
   async function refresh() {
     const run = ++state.run;
     state.loading = true;
@@ -853,17 +846,6 @@
     extras.flows = flows;
     extras.flowsLoaded = true;
     if (run === state.run && state.selected === name) render();
-  }
-
-  function setAutoRefresh(seconds) {
-    state.autoRefresh = seconds;
-    if (state.timer) clearInterval(state.timer);
-    state.timer = null;
-    if (!seconds) return;
-    state.timer = setInterval(() => {
-      if (!monitorOpen()) return setAutoRefresh(0);
-      if (!state.loading && !state.payload) refresh();
-    }, seconds * 1000);
   }
 
   function sortedQueues() {
@@ -1210,12 +1192,6 @@
 
   function buildRoot() {
     const checkbox = (text, key) => el("label", {}, [el("input", { type: "checkbox", checked: state[key], onchange: (event) => ((state[key] = event.target.checked), render()) }), " " + text]);
-    const intervals = [
-      [0, "Auto refresh off"],
-      [30, "Every 30 s"],
-      [60, "Every minute"],
-      [300, "Every 5 minutes"],
-    ];
     return el("div", { class: PREFIX }, [
       el("div", { class: cls("bar") }, [
         el("div", { class: "ui small input" }, el("input", { type: "search", placeholder: "Filter queues", oninput: (event) => ((state.queueFilter = event.target.value), render()) })),
@@ -1223,11 +1199,6 @@
         checkbox("Problems only", "onlyProblems"),
         el("span", { class: cls("grow") }),
         el("span", { class: cls("muted"), "data-part": "status" }),
-        el(
-          "select",
-          { "aria-label": "Auto refresh", onchange: (event) => setAutoRefresh(Number(event.target.value)) },
-          intervals.map(([value, text]) => el("option", { value: String(value), text }))
-        ),
         button("Refresh", () => refresh(), { class: "primary" }),
       ]),
       el("div", { class: cls("tiles"), "data-part": "tiles" }),
@@ -1235,45 +1206,14 @@
     ]);
   }
 
-  function readSettings(settings) {
+  async function openMonitor(pluginHelper, settings) {
     const minutes = Number(settings?.[PLUGIN_ID + "---stuckMinutes"]);
     state.stuckMinutes = Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_STUCK_MINUTES;
-    const notify = Number(settings?.[PLUGIN_ID + "---notify"]);
-    return { notifyMinutes: Number.isFinite(notify) && notify > 0 ? notify : 0 };
-  }
-
-  async function openMonitor(pluginHelper, settings) {
-    readSettings(settings);
     ensureStyles();
-    setAutoRefresh(0);
     Object.assign(state, { queueFilter: "", messageFilter: "", onlyEoio: false, onlyProblems: false, checked: {}, payload: null, loadError: null });
     state.root = buildRoot();
-    await pluginHelper.functions.popup(state.root, "JMS Queue Monitor", { fullscreen: true, onclose: () => setAutoRefresh(0) });
+    await pluginHelper.functions.popup(state.root, "JMS Queue Monitor", { fullscreen: true });
     await refresh();
-  }
-
-  // optional toast for newly blocked EOIO queues while the monitor is closed
-  async function backgroundCheck(settings) {
-    const { notifyMinutes } = readSettings(settings);
-    if (!notifyMinutes || state.backgroundRunning || monitorOpen()) return;
-    if (Date.now() - state.lastBackgroundCheck < notifyMinutes * 60000) return;
-    state.lastBackgroundCheck = Date.now();
-    state.backgroundRunning = true;
-    try {
-      const { queues, details } = await fetchOverview([]);
-      const now = Date.now();
-      const blocked = queues.map((queue) => ({ queue, analysis: analyze(queue, details[queue.name], state.stuckMinutes, now) })).filter((row) => row.analysis.state === "blocked");
-      const fresh = blocked.filter((row) => state.notified[row.queue.name] !== row.analysis.head.jmsId);
-      state.notified = Object.fromEntries(blocked.map((row) => [row.queue.name, row.analysis.head.jmsId]));
-      if (fresh.length) {
-        const names = fresh.slice(0, 3).map((row) => `${row.queue.name} (${row.analysis.holding} on hold)`);
-        showToast(names.join(", ") + (fresh.length > 3 ? ` and ${fresh.length - 3} more` : ""), `${plural(fresh.length, "EOIO queue")} blocked`, "warning");
-      }
-    } catch (error) {
-      log.debug("jmsQueueMonitor: background check failed", error);
-    } finally {
-      state.backgroundRunning = false;
-    }
   }
 
   const plugin = {
@@ -1288,17 +1228,6 @@
       "JMS queues with a focus on exactly once in order (exclusive queues), like the EOIO sequences of the SAP PI/PO message monitor: which queues are blocked, the blocking message with its error, the messages on hold behind it and the stored payload. Shows for a queue which integration flows produce its messages and which consume them, with the number of concurrent processes of the JMS sender adapter. Cancels the blocking message so that the sequence continues (asks first, needs the administrator role). Only calls the tenant that is open.",
     settings: {
       stuckMinutes: { text: "No progress after (minutes)", type: "textinput", scope: "browser", placeholder: "15" },
-      notify: {
-        text: "Notify about blocked EOIO queues",
-        type: "select",
-        scope: "browser",
-        options: [
-          { value: "0", label: "Off", default: true },
-          { value: "5", label: "Every 5 minutes" },
-          { value: "15", label: "Every 15 minutes" },
-          { value: "60", label: "Every hour" },
-        ],
-      },
     },
     toolbarButton: {
       title: "JMS Queues (EOIO)",
@@ -1307,9 +1236,6 @@
       onClick: async (pluginHelper, settings) => {
         await openMonitor(pluginHelper, settings);
       },
-    },
-    heartbeat: async (pluginHelper, settings) => {
-      await backgroundCheck(settings);
     },
   };
 
