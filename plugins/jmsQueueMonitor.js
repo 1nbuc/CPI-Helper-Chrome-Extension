@@ -11,9 +11,9 @@
   const MESSAGES_TIMEOUT = 30000; // ms one request for the messages of a queue may take
   const DEFAULT_STUCK_MINUTES = 15;
   const PARALLEL_CALLS = 4;
-  const WRITER_LOOKUP = 200; // messages per queue whose producer is looked up in the message processing logs
-  const WRITER_CHUNK = 15; // log ids per request of that lookup
-  const WRITER_LOOKUP_SINGLE = 40; // the same on a tenant that needs one request per message
+  const LOG_LOOKUP = 200; // messages per queue whose message processing logs are looked up
+  const LOG_CHUNK = 15; // correlation ids per request of that lookup
+  const LOG_LOOKUP_SINGLE = 40; // the same on a tenant that needs one request per message
   const FLOW_CACHE_MS = 5 * 60000; // how long the deployment status of an integration flow is kept
   const FLOW_LIMIT = 12; // integration flows per queue whose deployment status is read
   const STATE_ORDER = ["blocked", "stuck", "stopped", "errors", "loaderror", "ok", "unknown", "empty"];
@@ -29,8 +29,7 @@
     details: {},
     extras: {},
     flows: {},
-    writers: {},
-    writersOneByOne: false,
+    logsOneByOne: false,
     broker: null,
     selected: null,
     queueFilter: "",
@@ -314,7 +313,8 @@
       ? `JmsMessages(Msgid='${odataKey(message.jmsId)}',Name='${odataKey(message.queue)}',Failed=${message.failed ? "true" : "false"})`
       : `MessagingMessages(jmsMessageId='${odataKey(message.jmsId)}',queueName='${odataKey(message.queue)}')`;
 
-  // the log stored with a queue message is the one of the flow that wrote it, the consumer logs share its correlation id
+  // the log a queue message names is the one of its consumer: it exists once the consumer has picked the message up
+  // and is reused for every retry. the log of the producer shares the correlation id
   async function fetchMplInfo(message) {
     const select = "&$select=MessageGuid,CorrelationId,Status,IntegrationFlowName,LogStart,LogEnd,CustomStatus&$orderby=LogEnd desc&$top=50&$format=json";
     const query = async (filter) => odataRows(await apiCall("GET", "MessageProcessingLogs?$filter=" + filter + select)).rows;
@@ -327,7 +327,8 @@
     if (correlationId) logs = await query("CorrelationId eq " + odataString(correlationId));
     if (!logs.length) return null;
     const newest = (status) => logs.filter((entry) => entry.Status === status).sort((a, b) => (toTime(b.LogStart) || 0) - (toTime(a.LogStart) || 0))[0] || null;
-    return { retry: newest("RETRY"), failed: newest("FAILED"), writer: logs.find((entry) => entry.MessageGuid === message.mplId) || null, logs };
+    const own = logs.find((entry) => entry.MessageGuid === message.mplId);
+    return { retry: own?.Status === "RETRY" ? own : newest("RETRY"), failed: newest("FAILED"), logs };
   }
 
   async function fetchErrorText(messageGuid) {
@@ -353,39 +354,48 @@
     return rows.map((row) => ({ name: row.Name || row.Id || "", id: row.Id || row.Name || "" })).filter((artifact) => artifact.name);
   }
 
-  const writerLookup = () => (state.writersOneByOne ? WRITER_LOOKUP_SINGLE : WRITER_LOOKUP);
+  const logLookup = () => (state.logsOneByOne ? LOG_LOOKUP_SINGLE : LOG_LOOKUP);
 
-  // producer of a message = flow of its message processing log. asked in chunks, one by one if the tenant refuses "or"
-  async function fetchWriters(messages) {
-    if (Object.keys(state.writers).length > 20000) state.writers = {};
-    const missing = () => [
+  // logs of the first messages of a queue, by correlation id. asked in chunks, one by one if the tenant refuses "or"
+  async function fetchLogs(messages) {
+    const logs = {};
+    const ids = [
       ...new Set(
         messages
-          .slice(0, writerLookup())
-          .map((message) => message.mplId)
-          .filter((id) => id && !(id in state.writers))
+          .slice(0, logLookup())
+          .map((message) => message.correlationId)
+          .filter(Boolean)
       ),
     ];
+    const size = state.logsOneByOne ? 1 : LOG_CHUNK;
+    const chunks = [];
+    for (let start = 0; start < ids.length; start += size) chunks.push(ids.slice(start, start + size));
     const query = async (chunk) => {
-      const filter = chunk.map((id) => "MessageGuid eq " + odataString(id)).join(" or ");
-      const { rows } = odataRows(await apiCall("GET", "MessageProcessingLogs?$filter=" + filter + "&$select=MessageGuid,IntegrationFlowName,Status&$format=json"));
-      chunk.forEach((id) => (state.writers[id] = null));
-      rows.forEach((row) => (state.writers[row.MessageGuid] = { flow: row.IntegrationFlowName || "", status: row.Status || "" }));
+      const filter = chunk.map((id) => "CorrelationId eq " + odataString(id)).join(" or ");
+      const { rows } = odataRows(await apiCall("GET", "MessageProcessingLogs?$filter=" + filter + "&$select=MessageGuid,CorrelationId,IntegrationFlowName,Status,LogStart&$format=json"));
+      rows.forEach((row) => (logs[row.CorrelationId] ||= []).push(row));
     };
-    if (!state.writersOneByOne) {
-      const ids = missing();
-      const chunks = [];
-      for (let start = 0; start < ids.length; start += WRITER_CHUNK) chunks.push(ids.slice(start, start + WRITER_CHUNK));
-      if (!chunks.length) return;
-      try {
-        await query(chunks[0]);
-      } catch (error) {
-        if (chunks[0].length < 2) return;
-        state.writersOneByOne = true;
-      }
-      if (!state.writersOneByOne) return void (await mapLimit(chunks.slice(1), PARALLEL_CALLS, (chunk) => query(chunk).catch(() => {})));
+    if (!chunks.length) return logs;
+    try {
+      await query(chunks[0]);
+    } catch (error) {
+      if (size === 1 || chunks[0].length < 2) return logs;
+      state.logsOneByOne = true;
+      return fetchLogs(messages);
     }
-    await mapLimit(missing(), PARALLEL_CALLS, (id) => query([id]).catch(() => {}));
+    await mapLimit(chunks.slice(1), PARALLEL_CALLS, (chunk) => query(chunk).catch(() => {}));
+    return logs;
+  }
+
+  // of the logs with the correlation id of a queue message: the one the message names is the consumer's, the
+  // producer's is the last one that started before the message was stored (a flow that uses the queue first)
+  function messageLogs(message, logs, usedBy) {
+    const rows = logs?.[message.correlationId] || [];
+    const consumer = rows.find((row) => row.MessageGuid === message.mplId) || null;
+    const started = (row) => toTime(row.LogStart) || 0;
+    const before = rows.filter((row) => row !== consumer && started(row) <= (message.createdAt || Infinity) + 1000).sort((a, b) => started(b) - started(a));
+    const producer = before.find((row) => (usedBy || []).some((artifact) => sameArtifact(artifact.name, row.IntegrationFlowName))) || before[0] || null;
+    return { consumer, producer };
   }
 
   async function fetchDeployment(flowId) {
@@ -472,15 +482,14 @@
       .replace(/[^a-z0-9]/g, "");
   const sameArtifact = (a, b) => flowKey(a) === flowKey(b);
 
-  // the flows around a queue. Where-Used names the deployed flows that use it, the message processing logs tell the
-  // role: the flow that wrote a stored message produces, the flow that fails on the first one consumes
+  // the flows around a queue: Where-Used names the deployed flows that use it, the logs of its messages tell their role
   function buildTopology(queue, detail, extras) {
     const entries = [];
     const index = {};
     const entry = (name, id) => {
       let found = index[flowKey(name)] || (id ? index[flowKey(id)] : null);
       if (!found) {
-        found = { name, id: id || name, wrote: 0, failing: null };
+        found = { name, id: id || name, wrote: 0, picked: 0, failing: null };
         entries.push(found);
       }
       index[flowKey(name)] = found;
@@ -488,16 +497,17 @@
       return found;
     };
     for (const artifact of extras?.usedBy || []) entry(artifact.name, artifact.id);
-    const looked = (detail?.messages || []).slice(0, writerLookup());
+    const looked = (detail?.messages || []).slice(0, logLookup());
     for (const message of looked) {
-      const writer = state.writers[message.mplId];
-      if (writer?.flow) entry(writer.flow).wrote++;
+      const { consumer, producer } = messageLogs(message, extras?.logs, extras?.usedBy);
+      if (producer?.IntegrationFlowName) entry(producer.IntegrationFlowName).wrote++;
+      if (consumer?.IntegrationFlowName) entry(consumer.IntegrationFlowName).picked++;
     }
     const retry = detail?.mpl?.retry;
-    if (retry?.IntegrationFlowName && retry.MessageGuid !== detail.messages?.[0]?.mplId) entry(retry.IntegrationFlowName).failing = retry;
+    if (retry?.IntegrationFlowName) entry(retry.IntegrationFlowName).failing = retry;
     for (const item of entries) item.deployment = extras?.flows?.[flowKey(item.name)];
     const producers = entries.filter((item) => item.wrote);
-    return { entries, producers, others: entries.filter((item) => !item.wrote || item.failing), looked: looked.length, total: detail?.messages?.length || 0 };
+    return { entries, producers, others: entries.filter((item) => !item.wrote || item.picked || item.failing), looked: looked.length, total: detail?.messages?.length || 0 };
   }
 
   // a message that became the head while the page was open has waited for its turn, not for the consumer
@@ -713,10 +723,15 @@
     const detail = state.details[name];
     const analysis = analyze(queue, detail, state.stuckMinutes, Date.now());
     const previous = state.extras[name];
-    const extras = { errorText: null, errorOf: analysis.blocker?.MessageGuid || null, usedBy: null, flows: { ...previous?.flows }, flowsLoaded: !!previous?.flowsLoaded, loaded: false };
+    const extras = { errorText: null, errorOf: analysis.blocker?.MessageGuid || null, usedBy: null, logs: previous?.logs || null, flows: { ...previous?.flows }, flowsLoaded: !!previous?.flowsLoaded, loaded: false };
     if (!previous) state.extras[name] = extras;
     const known = detail?.usedBy;
-    const tasks = [(known ? Promise.resolve(known) : fetchUsedBy(name)).then((usedBy) => (extras.usedBy = usedBy)).catch(() => {}), fetchWriters(detail?.messages || []).catch(() => {})];
+    const tasks = [
+      (known ? Promise.resolve(known) : fetchUsedBy(name)).then((usedBy) => (extras.usedBy = usedBy)).catch(() => {}),
+      fetchLogs(detail?.messages || [])
+        .then((logs) => (extras.logs = logs))
+        .catch(() => {}),
+    ];
     if (extras.errorOf) {
       tasks.push(
         fetchErrorText(extras.errorOf)
@@ -833,14 +848,15 @@
       const reason = detail.error.timeout ? `the tenant gave no answer within ${MESSAGES_TIMEOUT / 1000} s` : `HTTP ${detail.error.status || "error"}`;
       return [header, box("loaderror", `The messages of this queue could not be loaded (${reason}).`, { "data-part": "detailerror" })];
     }
-    return [header, renderBanner(queue, analysis, detail, extras, topology), renderTopology(queue, extras, topology), renderMessages(queue, analysis, detail)];
+    return [header, renderBanner(queue, analysis, detail, extras, topology), renderTopology(queue, extras, topology), renderMessages(queue, analysis, detail, extras)];
   }
 
   function renderFlowCard(item, role, topology) {
     const lines = [];
     if (role === "producer") lines.push(el("div", { text: `Wrote ${item.wrote} of the ${topology.looked < topology.total ? "first " : ""}${plural(topology.looked, "message")} in the queue` }));
     else if (item.failing) lines.push(el("div", { text: "Consumer: fails on the first message and retries it" }));
-    else lines.push(el("div", { class: cls("muted"), text: "Uses this queue, none of the stored messages is from it" }));
+    else if (item.picked) lines.push(el("div", { text: `Consumer: picked up ${plural(item.picked, "message")} of the queue` }));
+    else lines.push(el("div", { class: cls("muted"), text: "Uses this queue, no log of it for the stored messages" }));
     const status = item.deployment === null ? label("Not deployed", "red") : item.deployment?.status === "STARTED" ? label("Started") : item.deployment?.status ? label(item.deployment.status, "red") : null;
     return el("div", { class: "ui segment", "data-card": role }, [el("b", {}, [link(item.name, flowLink(item.name), "Messages of this integration flow in the message monitor"), " ", status]), ...lines]);
   }
@@ -863,7 +879,7 @@
         "→",
         lane("Consumers and related flows", "related", flowCards("related", topology.others), "Where-Used lists no other integration flow for this queue."),
       ]),
-      note("Producers: message processing logs of the stored messages. Related flows: deployed integration flows that use the queue (Where-Used)."),
+      note("Producers and consumers: message processing logs of the stored messages. Related flows: deployed integration flows that use the queue (Where-Used)."),
     ]);
   }
 
@@ -917,11 +933,11 @@
     return box(kind, [...lines, actions.length ? el("div", { class: cls("bar") }, actions) : null], { "data-part": "banner" });
   }
 
-  function renderMessages(queue, analysis, detail) {
+  function renderMessages(queue, analysis, detail, extras) {
     if (!detail.messages.length) return box("", "No messages in this queue.");
     const now = Date.now();
     const filter = state.messageFilter.trim().toLowerCase();
-    const writer = (message) => state.writers[message.mplId]?.flow || "";
+    const writer = (message) => messageLogs(message, extras.logs, extras.usedBy).producer?.IntegrationFlowName || "";
     const numbered = detail.messages.map((message, position) => ({ message, position }));
     const matching = filter
       ? numbered.filter(({ message }) =>
@@ -965,7 +981,7 @@
         el("td", {}, check),
         cell(String(position + 1)),
         cell(MESSAGE_LABEL[status] + (overdue ? " · overdue" : ""), TONE[status]),
-        el("td", { class: cls("mono") }, message.mplId ? link(message.mplId, monitorLink(message.mplId), "Open the message processing log") : ""),
+        el("td", { class: cls("mono") }, message.mplId ? link(message.mplId, monitorLink(message.mplId), "Message processing log of the consumer. It exists once the consumer has picked the message up") : ""),
         cell(writer(message)),
         el("td", { class: cls("mono"), title: message.jmsId }, el("span", { class: "cpiHelper_copyable " + cls("clip"), text: message.jmsId })),
         cell(formatTime(message.createdAt)),
@@ -1015,14 +1031,11 @@
     const title = el("h5", { class: "ui header", text: "Message path" });
     const empty = !payload.logs ? "Loading message processing logs…" : payload.logs.length ? "" : "No message processing log found for this message. Logs are deleted after their retention time.";
     if (empty) return el("div", { "data-part": "path" }, [title, note(empty)]);
-    const queue = state.queues.find((entry) => entry.name === message.queue);
-    const related = queue ? buildTopology(queue, state.details[queue.name], state.extras[queue.name]).entries : [];
-    const written = toTime(payload.logs.find((log) => log.MessageGuid === message.mplId)?.LogStart) || message.createdAt || 0;
+    const { consumer, producer } = messageLogs(message, { [message.correlationId]: payload.logs }, state.extras[message.queue]?.usedBy);
     const role = (log) => {
-      if (log.MessageGuid === message.mplId) return label("Producer", "blue");
-      const after = (toTime(log.LogStart) || 0) >= written;
-      if (after && related.some((item) => sameArtifact(item.name, log.IntegrationFlowName))) return label("Consumer", "blue");
-      return label(after ? "After the queue" : "Before the queue");
+      if (log === consumer) return label("Consumer", "blue");
+      if (log === producer) return label("Producer", "blue");
+      return label((toTime(log.LogStart) || 0) > (message.createdAt || 0) ? "After the queue" : "Before the queue");
     };
     const rows = [...payload.logs]
       .sort((a, b) => (toTime(a.LogStart) || 0) - (toTime(b.LogStart) || 0))
