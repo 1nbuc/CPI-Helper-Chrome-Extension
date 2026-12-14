@@ -6,8 +6,13 @@
 // monitor shows an EOIO sequence: which queues are blocked, which message blocks them and why, how many
 // messages are on hold behind it, and it can cancel the blocking message so that the successors continue.
 //
+// For the queue that is open it also shows who writes to it and who reads it, like sender and receiver of a
+// PI/PO queue: the producers come from the message processing logs of the stored messages, the consumers and
+// their number of concurrent processes from the JMS adapters of the integration flows that use the queue.
+//
 // Data: only the OData API of the tenant that is open (MessagingQueues / MessagingMessages, on older tenants
-// Queues / JmsMessages, plus MessageProcessingLogs for the error of the blocking message). Nothing is stored.
+// Queues / JmsMessages, MessageProcessingLogs for producer, consumer and the error of the blocking message,
+// IntegrationDesigntimeArtifacts / IntegrationRuntimeArtifacts for the JMS adapters). Nothing is stored.
 (() => {
   const PLUGIN_ID = "jmsQueueMonitor";
   const PREFIX = "jmsQueueMonitor";
@@ -16,6 +21,11 @@
   const MAX_ROWS = 500; // rows rendered in the message table
   const DEFAULT_STUCK_MINUTES = 15;
   const PARALLEL_CALLS = 4;
+  const WRITER_LOOKUP = 200; // messages per queue whose producer is looked up in the message processing logs
+  const WRITER_CHUNK = 15; // log ids per request of that lookup
+  const WRITER_LOOKUP_SINGLE = 40; // the same on a tenant that needs one request per message
+  const FLOW_CACHE_MS = 5 * 60000; // how long the adapter settings of an integration flow are kept
+  const FLOW_LIMIT = 12; // integration flows per queue whose adapter settings are read
   const STATE_ORDER = ["blocked", "stuck", "stopped", "errors", "loaderror", "ok", "unknown", "empty"];
   const STATE_LABEL = { blocked: "Blocked", stuck: "No progress", stopped: "Stopped", errors: "Failed messages", ok: "In order", loaderror: "Not readable", unknown: "–", empty: "Empty" };
   const MESSAGE_LABEL = { blocking: "Blocking", processing: "Next", stuck: "Next (waiting)", stopped: "Stopped", holding: "Holding", failed: "Failed", overdue: "Overdue", waiting: "Waiting" };
@@ -25,7 +35,11 @@
     root: null,
     queues: [],
     details: {}, // queue name -> { messages, total, truncated, mpl, error, loadedAt }
-    extras: {}, // queue name -> { errorText, usedBy } loaded when the queue is opened
+    extras: {}, // queue name -> { errorText, usedBy, topology } loaded when the queue is opened
+    flows: {}, // integration flow id -> { at, promise } of its JMS adapters and deployment
+    writers: {}, // message processing log id -> { flow, status } of the flow that wrote a queue message, null if unknown
+    writersOneByOne: false,
+    contentApi: null, // base path that answered for IntegrationDesigntimeArtifacts
     broker: null,
     selected: null,
     queueFilter: "",
@@ -40,7 +54,7 @@
     timer: null,
     autoRefresh: 0,
     stuckMinutes: DEFAULT_STUCK_MINUTES,
-    payload: null, // { message, files, bytes, error } while the payload view is open
+    payload: null, // { message, files, bytes, error, logs } while the payload view is open
     lastBackgroundCheck: 0,
     backgroundRunning: false,
     notified: {}, // queue name -> jms id of the blocking message a toast was shown for
@@ -94,6 +108,17 @@
     .${PREFIX}_empty { padding: 1.5rem; text-align: center; color: var(--cpih-text-muted); }
     .${PREFIX}_section { margin: 0.75rem; }
     .${PREFIX}_section h5 { margin: 0 0 0.35rem; font-size: 0.9rem; }
+    .${PREFIX}_topology { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 0.8fr) auto minmax(0, 1fr); gap: 0.5rem; align-items: stretch; }
+    @media (max-width: 900px) { .${PREFIX}_topology { grid-template-columns: 1fr; } .${PREFIX}_arrow { transform: rotate(90deg); justify-self: center; } }
+    .${PREFIX}_lane { display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; }
+    .${PREFIX}_lane > h5 { margin: 0; font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--cpih-text-muted); }
+    .${PREFIX}_arrow { align-self: center; font-size: 1.4rem; line-height: 1; color: var(--cpih-text-muted); padding-top: 1.2rem; }
+    .${PREFIX}_card { border: 1px solid var(--cpih-border); border-radius: var(--cpih-radius); padding: 0.5rem 0.65rem; background: var(--cpih-bg-subtle); min-width: 0; }
+    .${PREFIX}_card_queue { border-color: var(--cpih-info-border); background: var(--cpih-info-bg); flex: 1 1 auto; }
+    .${PREFIX}_card_none { border-style: dashed; background: none; color: var(--cpih-text-muted); }
+    .${PREFIX}_card p { margin: 0.2rem 0 0; }
+    .${PREFIX}_card_title { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; font-weight: 600; word-break: break-all; }
+    .${PREFIX}_big { font-size: 1.1rem; font-weight: 600; }
   `;
 
   // ---------------------------------------------------------------- small helpers
@@ -299,7 +324,7 @@
     if (correlationId) logs = await query("CorrelationId eq " + odataString(correlationId));
     if (!logs.length) return null;
     const newest = (status) => logs.filter((entry) => entry.Status === status).sort((a, b) => (toTime(b.LogStart) || 0) - (toTime(a.LogStart) || 0))[0] || null;
-    return { retry: newest("RETRY"), failed: newest("FAILED"), writer: logs.find((entry) => entry.MessageGuid === message.mplId) || null };
+    return { retry: newest("RETRY"), failed: newest("FAILED"), writer: logs.find((entry) => entry.MessageGuid === message.mplId) || null, logs };
   }
 
   async function fetchErrorText(messageGuid) {
@@ -311,6 +336,155 @@
   async function fetchUsedBy(queueName) {
     const { rows } = await odataList(`Queues('${odataKey(queueName)}')/Artifacts`, 200);
     return rows.map((row) => ({ name: row.Name || row.Id || "", id: row.Id || row.Name || "" })).filter((artifact) => artifact.name);
+  }
+
+  const writerLookup = () => (state.writersOneByOne ? WRITER_LOOKUP_SINGLE : WRITER_LOOKUP);
+
+  // the flow that wrote a queue message is the flow of the message processing log stored with the message.
+  // looked up in chunks and remembered, the answer does not change
+  async function fetchWriters(messages) {
+    if (Object.keys(state.writers).length > 20000) state.writers = {};
+    const missing = () => [
+      ...new Set(
+        messages
+          .slice(0, writerLookup())
+          .map((message) => message.mplId)
+          .filter((id) => id && !(id in state.writers))
+      ),
+    ];
+    const query = async (chunk) => {
+      const filter = chunk.map((id) => "MessageGuid eq " + odataString(id)).join(" or ");
+      const { rows } = odataRows(await apiCall("GET", "MessageProcessingLogs?$filter=" + filter + "&$select=MessageGuid,IntegrationFlowName,Status&$format=json"));
+      chunk.forEach((id) => (state.writers[id] = null));
+      rows.forEach((row) => (state.writers[row.MessageGuid] = { flow: row.IntegrationFlowName || "", status: row.Status || "" }));
+    };
+    if (!state.writersOneByOne) {
+      const ids = missing();
+      const chunks = [];
+      for (let start = 0; start < ids.length; start += WRITER_CHUNK) chunks.push(ids.slice(start, start + WRITER_CHUNK));
+      if (!chunks.length) return;
+      try {
+        await query(chunks[0]);
+      } catch (error) {
+        if (chunks[0].length < 2) return;
+        // the tenant does not take several ids in one filter: one request per message from now on, for fewer messages
+        state.writersOneByOne = true;
+      }
+      if (!state.writersOneByOne) return void (await mapLimit(chunks.slice(1), PARALLEL_CALLS, (chunk) => query(chunk).catch(() => {})));
+    }
+    await mapLimit(missing(), PARALLEL_CALLS, (id) => query([id]).catch(() => {}));
+  }
+
+  const unescapeProperty = (text) => text.replace(/\\u([0-9a-fA-F]{4})|\\(.)/g, (all, hex, char) => (hex ? String.fromCharCode(parseInt(hex, 16)) : ({ n: "\n", t: "\t", r: "\r", f: "\f" }[char] ?? char)));
+
+  // parameters.prop of an integration flow: the values of its externalized parameters (java properties format)
+  function parseProperties(text) {
+    const values = {};
+    const lines = text.split(/\r?\n/);
+    for (let index = 0; index < lines.length; index++) {
+      let line = lines[index].trimStart();
+      if (!line || line[0] === "#" || line[0] === "!") continue;
+      while (/(^|[^\\])(\\\\)*\\$/.test(line) && index + 1 < lines.length) line = line.slice(0, -1) + lines[++index].trimStart();
+      const parts = /^((?:\\.|[^\\=:\s])*)\s*[=:]?\s*(.*)$/.exec(line);
+      if (parts && parts[1]) values[unescapeProperty(parts[1])] = unescapeProperty(parts[2]);
+    }
+    return values;
+  }
+
+  // JMS adapters of an integration flow model (.iflw). a JMS sender adapter reads a queue (the flow consumes),
+  // a JMS receiver adapter writes to one (the flow produces). {{name}} is an externalized parameter
+  function parseAdapters(xml, parameters) {
+    const model = new DOMParser().parseFromString(xml, "application/xml");
+    const resolve = (value) => String(value ?? "").replace(/\{\{([^{}]+)\}\}/g, (all, name) => (name in parameters ? parameters[name] : all));
+    const adapters = [];
+    for (const messageFlow of model.getElementsByTagNameNS("*", "messageFlow")) {
+      const properties = {};
+      for (const property of messageFlow.getElementsByTagNameNS("*", "property")) {
+        const key = property.getElementsByTagNameNS("*", "key")[0]?.textContent;
+        if (key) properties[key] = property.getElementsByTagNameNS("*", "value")[0]?.textContent ?? "";
+      }
+      if (properties.ComponentType !== "JMS") continue;
+      const consumer = /sender/i.test(properties.direction || /direction::(\w+)/.exec(properties.cmdVariantUri || "")?.[1] || "");
+      const find = (pattern) => Object.keys(properties).find((key) => pattern.test(key));
+      const read = (key) => (key && properties[key] !== undefined && properties[key] !== "" ? resolve(properties[key]) : null);
+      adapters.push({
+        role: consumer ? "consumer" : "producer",
+        queue: read(consumer ? "QueueName_inbound" : "QueueName_outbound") ?? read(find(/^QueueName/i)) ?? "",
+        concurrency: consumer ? (read("NumberConcurrentProcesses") ?? read(find(/concurren/i))) : null,
+        retryInterval: consumer ? read("RetryInterval") : null,
+        maxRetryInterval: consumer ? read("MaxRetryInterval") : null,
+        exponentialBackoff: consumer ? toBool(read("ExponentialBackoff")) : null,
+        deadLetterQueue: consumer ? toBool(read("useDeadLetterQueue")) : null,
+      });
+    }
+    return adapters;
+  }
+
+  // the bundle of an integration flow from the design workspace. depending on the tenant the content api is
+  // served under /api/v1 or next to the monitoring api: the first base that returns a zip is kept
+  async function fetchBundle(flowId) {
+    const path = `IntegrationDesigntimeArtifacts(Id='${odataKey(flowId)}',Version='active')/$value`;
+    const bases = state.contentApi ? [state.contentApi] : [...new Set(["/api/v1/", apiBase()])];
+    let error = null;
+    for (const base of bases) {
+      const response = await fetch(absolutePath(base + path), { credentials: "include" });
+      let problem = response.ok ? null : httpError(response, "Download of " + flowId);
+      if (!problem) {
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        if (bytes[0] === 0x50 && bytes[1] === 0x4b) {
+          state.contentApi = base;
+          return JSZip.loadAsync(bytes);
+        }
+        problem = new Error("Download of " + flowId + " is not a zip");
+      }
+      // a 404 may be the wrong base, any other answer says more
+      if (!error || (error.status === 404 && problem.status !== 404)) error = problem;
+    }
+    throw error;
+  }
+
+  async function fetchAdapters(flowId) {
+    if (typeof JSZip === "undefined") throw new Error("JSZip is not available");
+    const zip = await fetchBundle(flowId);
+    const names = Object.keys(zip.files);
+    const text = async (pattern) => {
+      const name = names.find((candidate) => pattern.test(candidate) && !zip.files[candidate].dir);
+      return name ? new TextDecoder().decode(await zip.files[name].async("uint8array")) : "";
+    };
+    const model = await text(/\.iflw$/i);
+    if (!model) throw new Error("No integration flow model in the bundle of " + flowId);
+    const manifest = await text(/(^|\/)MANIFEST\.MF$/i);
+    return { adapters: parseAdapters(model, parseProperties(await text(/(^|\/)parameters\.prop$/i))), designVersion: /^Bundle-Version:\s*(\S+)/m.exec(manifest)?.[1] || "" };
+  }
+
+  // deployment of an integration flow: { status, version }, null if it is not deployed, undefined if unknown
+  async function fetchDeployment(flowId) {
+    const response = await makeCallPromiseV2("GET", `/api/v1/IntegrationRuntimeArtifacts('${odataKey(flowId)}')?$format=json`, false, "application/json", null, false, null, false);
+    if (response?.successful) {
+      const artifact = JSON.parse(response.responseText).d;
+      return artifact ? { status: artifact.Status || "", version: artifact.Version || "" } : undefined;
+    }
+    return response?.status === 404 ? null : undefined;
+  }
+
+  // JMS adapters and deployment of an integration flow, kept for a few minutes: several queues share flows
+  function flowInfo(flowId) {
+    const cached = state.flows[flowId];
+    if (cached && Date.now() - cached.at < FLOW_CACHE_MS) return cached.promise;
+    const load = async () => {
+      const flow = { id: flowId, adapters: null, designVersion: "", deployment: undefined, error: null };
+      await Promise.all([
+        fetchAdapters(flowId)
+          .then((result) => Object.assign(flow, result))
+          .catch((error) => (flow.error = error)),
+        fetchDeployment(flowId)
+          .then((deployment) => (flow.deployment = deployment))
+          .catch(() => {}),
+      ]);
+      return flow;
+    };
+    state.flows[flowId] = { at: Date.now(), promise: load() };
+    return state.flows[flowId].promise;
   }
 
   async function fetchBroker() {
@@ -378,13 +552,55 @@
     return { queues, details };
   }
 
-  const sameArtifact = (a, b) =>
-    String(a)
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, "") ===
-    String(b)
+  const flowKey = (name) =>
+    String(name)
       .toLowerCase()
       .replace(/[^a-z0-9]/g, "");
+  const sameArtifact = (a, b) => flowKey(a) === flowKey(b);
+
+  // who writes to a queue and who reads it. evidence: a JMS adapter of the flow that is configured for the queue,
+  // the message processing logs (the flow that wrote a stored message, the flow that fails on the first one).
+  // Where-Used names the flows that use the queue, their role comes from the other two
+  function buildTopology(queue, detail, extras) {
+    const entries = [];
+    const index = {};
+    const entry = (id, name) => {
+      let found = index[flowKey(id)] || (name ? index[flowKey(name)] : null);
+      if (!found) {
+        found = { id, name: name || id, wrote: 0, failing: null, flow: null, produces: null, consumes: null };
+        entries.push(found);
+      }
+      index[flowKey(id)] = found;
+      if (name) index[flowKey(name)] = found;
+      return found;
+    };
+    for (const artifact of extras?.usedBy || []) entry(artifact.id, artifact.name);
+    const looked = (detail?.messages || []).slice(0, writerLookup());
+    for (const message of looked) {
+      const writer = state.writers[message.mplId];
+      if (writer?.flow) entry(writer.flow).wrote++;
+    }
+    const retry = detail?.mpl?.retry;
+    if (retry?.IntegrationFlowName && retry.MessageGuid !== detail.messages?.[0]?.mplId) entry(retry.IntegrationFlowName).failing = retry;
+    const queueName = queue.name.toLowerCase();
+    for (const item of entries) {
+      item.flow = extras?.flows?.[flowKey(item.id)] || null;
+      const matching = (item.flow?.adapters || []).filter((adapter) => adapter.queue.toLowerCase() === queueName);
+      item.consumes = matching.find((adapter) => adapter.role === "consumer") || null;
+      item.produces = matching.find((adapter) => adapter.role === "producer") || null;
+    }
+    const producers = entries.filter((item) => item.produces || item.wrote);
+    const consumers = entries.filter((item) => item.consumes || item.failing);
+    return { entries, producers, consumers, others: entries.filter((item) => !producers.includes(item) && !consumers.includes(item)), looked: looked.length, total: detail?.messages?.length || 0 };
+  }
+
+  // concurrent processes that read a queue, per worker node. null if the adapter settings do not tell
+  function queueConcurrency(queue, topology) {
+    if (queue.exclusive === true) return 1;
+    const settings = topology.consumers.map((item) => item.consumes);
+    if (!settings.length || settings.some((adapter) => !adapter || !/^\d+$/.test(adapter.concurrency ?? ""))) return null;
+    return settings.reduce((sum, adapter) => sum + Number(adapter.concurrency), 0);
+  }
 
   // remembers since when a message is at the head of its exclusive queue. only a head that replaced another one
   // while this page was open gets a time: for the first one we see, the time it was stored is all we know
@@ -440,6 +656,13 @@
     return "/" + (cpiData.urlExtension || "") + "shell/monitoring/Messages/" + filter;
   }
 
+  // message monitor with the messages of one integration flow
+  function flowLink(flowId) {
+    const filter = { status: "ALL", packageId: "ALL", artifactIds: [flowId], type: "ALL", time: "PASTHOUR" };
+    const encoded = typeof cpihMonitorFilter === "function" ? cpihMonitorFilter(cpiData.runtimeLocationId, filter) : encodeURIComponent(JSON.stringify(filter));
+    return "/" + (cpiData.urlExtension || "") + "shell/monitoring/Messages/" + encoded;
+  }
+
   async function deleteMessages(queue, messages, analysis) {
     const head = analysis.head;
     const includesHead = !!head && messages.some((message) => message.jmsId === head.jmsId);
@@ -492,8 +715,13 @@
 
   // the stream of a queue message is a zip with body, headers.prop, properties.prop and attachments
   async function openPayload(message) {
-    state.payload = { message, files: null, bytes: null, error: null };
+    state.payload = { message, files: null, bytes: null, error: null, logs: null };
     render();
+    const payload = state.payload;
+    fetchMplInfo(message)
+      .then((info) => (payload.logs = info?.logs || []))
+      .catch(() => (payload.logs = []))
+      .then(() => state.payload === payload && payload.files && render());
     try {
       const response = await fetch(absolutePath(apiBase() + messagePath(message) + "/$value"), { credentials: "include" });
       if (!response.ok) throw httpError(response, "Download");
@@ -587,11 +815,13 @@
     const name = state.selected;
     const queue = state.queues.find((entry) => entry.name === name);
     if (!queue || (state.extras[name] && !reload)) return;
-    const analysis = analyze(queue, state.details[name], state.stuckMinutes, Date.now());
-    const extras = { errorText: null, errorOf: analysis.blocker?.MessageGuid || null, usedBy: null, loaded: false };
-    if (!state.extras[name]) state.extras[name] = extras;
-    const known = state.details[name]?.usedBy;
-    const tasks = [(known ? Promise.resolve(known) : fetchUsedBy(name)).then((usedBy) => (extras.usedBy = usedBy.map((artifact) => artifact.name))).catch(() => {})];
+    const detail = state.details[name];
+    const analysis = analyze(queue, detail, state.stuckMinutes, Date.now());
+    const previous = state.extras[name];
+    const extras = { errorText: null, errorOf: analysis.blocker?.MessageGuid || null, usedBy: null, flows: { ...previous?.flows }, flowsLoaded: !!previous?.flowsLoaded, loaded: false };
+    if (!previous) state.extras[name] = extras;
+    const known = detail?.usedBy;
+    const tasks = [(known ? Promise.resolve(known) : fetchUsedBy(name)).then((usedBy) => (extras.usedBy = usedBy)).catch(() => {}), fetchWriters(detail?.messages || []).catch(() => {})];
     if (extras.errorOf) {
       tasks.push(
         fetchErrorText(extras.errorOf)
@@ -604,6 +834,20 @@
     if (run !== state.run) return;
     state.extras[name] = extras;
     if (state.selected === name) render();
+
+    // second step, the slower one: the JMS adapters of the flows found so far
+    const flows = {};
+    await mapLimit(buildTopology(queue, detail, extras).entries.slice(0, FLOW_LIMIT), PARALLEL_CALLS, async (item) => {
+      let flow = await flowInfo(item.id);
+      if (flow.error && item.name !== item.id) {
+        const byName = await flowInfo(item.name);
+        if (!byName.error) flow = byName;
+      }
+      flows[flowKey(item.id)] = flow;
+    });
+    extras.flows = flows;
+    extras.flowsLoaded = true;
+    if (run === state.run && state.selected === name) render();
   }
 
   function setAutoRefresh(seconds) {
@@ -698,21 +942,96 @@
     const { queue, analysis } = row;
     const detail = state.details[queue.name];
     const extras = state.extras[queue.name] || {};
+    const topology = buildTopology(queue, detail, extras);
     const header = el("div", { class: cls("head") }, [
       el("strong", { class: "cpiHelper_copyable", text: queue.name }),
       queue.exclusive === true ? chip("eoio", "Exclusive (EOIO)") : queue.exclusive === false ? chip("", "Non-exclusive") : null,
       queue.active === false ? chip("stopped", "Stopped") : null,
       el("span", { class: cls("muted"), text: queue.entries === 1 ? "1 entry" : queue.entries + " entries" }),
-      extras.usedBy?.length ? el("span", { class: cls("muted"), text: "Used by: " + extras.usedBy.join(", ") }) : null,
       el("span", { class: cls("grow") }),
       el("a", { class: cls("link"), href: "/" + (cpiData.urlExtension || "") + "shell/monitoring/MessageQueues", target: "_blank", rel: "noopener", text: "Standard queue monitor" }),
     ]);
     if (!detail) return [header, el("div", { class: cls("empty"), text: "Loading messages…" })];
     if (detail.error) return [header, el("div", { class: cls("empty"), text: `The messages could not be loaded (HTTP ${detail.error.status || "error"}).` })];
-    return [header, renderBanner(queue, analysis, detail, extras), renderMessages(queue, analysis, detail)];
+    return [header, renderBanner(queue, analysis, detail, extras, topology), renderTopology(queue, detail, extras, topology), renderMessages(queue, analysis, detail)];
   }
 
-  function renderBanner(queue, analysis, detail, extras) {
+  function renderFlowCard(item, role, queue, topology, extras) {
+    const flow = item.flow;
+    const deployment = flow?.deployment;
+    const lines = [];
+    const line = (text, muted) => lines.push(el("p", { class: muted ? cls("muted") : "", text }));
+    if (role === "producer") {
+      if (item.wrote) line(`Wrote ${item.wrote} of the ${topology.looked < topology.total ? "first " : ""}${plural(topology.looked, "message")} in the queue`);
+      if (item.produces) line("JMS receiver adapter writes to this queue", !!item.wrote);
+      else if (flow && !flow.error) line("No JMS receiver adapter with this queue name in the flow (dynamic name or another version)", true);
+    } else {
+      const adapter = item.consumes;
+      if (item.failing) line("Fails on the first message and retries it");
+      if (adapter && queue.exclusive === true) line("One consumer, messages in order (exclusive queue)");
+      else if (adapter) line(adapter.concurrency ? `Concurrent processes: ${adapter.concurrency} per worker node` : "Concurrent processes: not found in the adapter settings");
+      if (adapter?.retryInterval) {
+        const growth = adapter.exponentialBackoff ? `, doubled each time up to ${adapter.maxRetryInterval || "?"} min` : "";
+        line(`Retry every ${adapter.retryInterval} min${growth}${adapter.deadLetterQueue ? " · dead-letter queue on" : ""}`, true);
+      }
+      if (!adapter && flow && !flow.error) line("No JMS sender adapter with this queue name in the flow (another adapter or another version)", true);
+    }
+    if (flow?.error) line(`Adapter settings not readable${flow.error.status ? ` (HTTP ${flow.error.status})` : ""}`, true);
+    else if (!flow) line(extras.flowsLoaded ? "Adapter settings not read" : "Reading adapter settings…", true);
+    if (deployment?.version && flow.designVersion && deployment.version !== flow.designVersion) line(`Deployed version ${deployment.version}, settings shown are from ${flow.designVersion}`, true);
+    const status = deployment === null ? chip("blocked", "Not deployed") : deployment?.status === "STARTED" ? chip("ok", "Started") : deployment?.status ? chip("stuck", deployment.status) : null;
+    return el("div", { class: cls("card"), "data-flow": item.id, "data-role": role }, [
+      el("div", { class: cls("card_title") }, [el("a", { class: cls("link"), href: flowLink(item.id), target: "_blank", rel: "noopener", title: "Messages of this integration flow in the message monitor", text: item.name }), status]),
+      ...lines,
+    ]);
+  }
+
+  // producers -> queue -> consumers, like sender and receiver of a queue in the PI/PO monitor
+  function renderTopology(queue, detail, extras, topology) {
+    const loading = !extras.loaded || !extras.flowsLoaded;
+    const none = (text) => el("div", { class: cls("card", "card_none"), text });
+    const lane = (title, role, items, emptyText) =>
+      el("div", { class: cls("lane"), "data-lane": role }, [el("h5", { text: title }), ...(items.length ? items.map((item) => renderFlowCard(item, role, queue, topology, extras)) : [none(loading ? "Looking…" : emptyText)])]);
+    const concurrency = queueConcurrency(queue, topology);
+    const reads =
+      queue.exclusive === true
+        ? [el("p", { class: cls("big"), text: "1 consumer" }), el("p", { class: cls("muted"), text: "Exclusive: one message after the other, in order" })]
+        : [
+            el("p", { class: cls("big"), "data-part": "concurrency", text: concurrency === null ? "–" : plural(concurrency, "concurrent process").replace(/processs$/, "processes") }),
+            el("p", { class: cls("muted"), text: concurrency === null ? (loading ? "Reading adapter settings…" : "Number of concurrent processes not found") : "per worker node, read in parallel without order" }),
+          ];
+    const queueCard = el("div", { class: cls("lane") }, [
+      el("h5", { text: "Queue" }),
+      el("div", { class: cls("card", "card_queue") }, [el("div", { class: cls("card_title"), text: queue.entries === 1 ? "1 entry" : queue.entries + " entries" }), ...reads]),
+    ]);
+    const notes = [];
+    const unreadable = loading ? [] : topology.others.filter((item) => item.flow?.error);
+    const unmatched = loading ? [] : topology.others.filter((item) => !item.flow?.error);
+    if (unreadable.length)
+      notes.push(`Uses this queue, but its adapter settings are not readable: ${unreadable.map((item) => item.name + (item.flow.error.status ? ` (HTTP ${item.flow.error.status})` : "")).join(", ")}. It can be a producer or the consumer.`);
+    if (unmatched.length) notes.push(`Also uses this queue, role not found: ${unmatched.map((item) => item.name).join(", ")}. Adapters like XI, AS2 or AS4 keep their messages in queues of their own, and a queue name can be set at runtime.`);
+    if (topology.entries.length > FLOW_LIMIT) notes.push(`Adapter settings were read for the first ${FLOW_LIMIT} integration flows only.`);
+    notes.push("Producers: message processing logs of the stored messages. Consumers and adapter settings: JMS adapters in the design-time version of the integration flows.");
+    return el("div", { class: cls("section"), "data-part": "topology" }, [
+      el("div", { class: cls("topology") }, [
+        lane(
+          "Producers",
+          "producer",
+          topology.producers,
+          topology.total
+            ? "No producer found: no message processing log for the stored messages and no JMS receiver adapter with this queue name."
+            : "No producer found. The queue is empty and no flow that uses it has a JMS receiver adapter with this queue name."
+        ),
+        el("div", { class: cls("arrow"), "aria-hidden": "true", text: "→" }),
+        queueCard,
+        el("div", { class: cls("arrow"), "aria-hidden": "true", text: "→" }),
+        lane("Consumers", "consumer", topology.consumers, "No consumer found: no flow that uses this queue has a JMS sender adapter with this queue name."),
+      ]),
+      ...notes.map((text) => el("p", { class: cls("muted"), text })),
+    ]);
+  }
+
+  function renderBanner(queue, analysis, detail, extras, topology) {
     const now = Date.now();
     const head = analysis.head;
     const lines = [];
@@ -720,7 +1039,9 @@
     if (analysis.state === "empty") {
       lines.push(el("p", { text: "The queue is empty." }));
     } else if (queue.exclusive !== true) {
-      lines.push(el("p", { text: `${plural(detail.messages.length, "message")}, ${analysis.failed} failed, ${analysis.overdue} overdue. A non-exclusive queue is read by several consumers in parallel, the order of the messages is not kept.` }));
+      const concurrency = queueConcurrency(queue, topology);
+      const parallel = concurrency === null ? "A non-exclusive queue can be read by several processes in parallel" : `This queue is read by ${concurrency === 1 ? "1 process" : concurrency + " concurrent processes"} per worker node`;
+      lines.push(el("p", { text: `${plural(detail.messages.length, "message")}, ${analysis.failed} failed, ${analysis.overdue} overdue. ${parallel}, the order of the messages is not kept.` }));
     } else if (analysis.state === "blocked") {
       const blocker = analysis.blocker;
       lines.push(el("p", {}, [el("b", { text: "Sequence blocked. " }), `The first message fails and is retried${analysis.since ? " for " + formatDuration(now - analysis.since) : ""}. ${plural(analysis.holding, "message")} on hold behind it.`]));
@@ -747,6 +1068,9 @@
           `The first message waits for ${formatDuration(now - analysis.since)} and no failing message processing log was found. Check that the integration flow that reads this queue is deployed and started. ${plural(analysis.holding, "message")} behind it.`,
         ])
       );
+      const down = topology.consumers.filter((item) => item.flow && (item.flow.deployment === null || (item.flow.deployment && item.flow.deployment.status !== "STARTED")));
+      if (down.length) lines.push(el("p", {}, [el("b", { text: "Consumer not running: " }), down.map((item) => `${item.name} (${item.flow.deployment === null ? "not deployed" : item.flow.deployment.status})`).join(", ") + "."]));
+      else if (extras.loaded && extras.flowsLoaded && !topology.consumers.length) lines.push(el("p", { text: "No integration flow with a JMS sender adapter for this queue was found." }));
       if (head.mplId) actions.push(el("a", { class: "ui mini button", href: monitorLink(head.mplId), target: "_blank", rel: "noopener", text: "Open in message monitor" }));
       actions.push(button("View payload", () => openPayload(head)));
     } else {
@@ -766,7 +1090,9 @@
     const numbered = detail.messages.map((message, position) => ({ message, position }));
     const matching = filter
       ? numbered.filter(({ message }) =>
-          [message.jmsId, message.mplId, message.sender, message.receiver, message.applicationId, message.messageType, message.correlationId, message.customStatus].some((value) => String(value).toLowerCase().includes(filter))
+          [message.jmsId, message.mplId, state.writers[message.mplId]?.flow || "", message.sender, message.receiver, message.applicationId, message.messageType, message.correlationId, message.customStatus].some((value) =>
+            String(value).toLowerCase().includes(filter)
+          )
         )
       : numbered;
     const shown = matching.slice(0, MAX_ROWS);
@@ -777,7 +1103,7 @@
       el("input", {
         class: cls("field"),
         type: "search",
-        placeholder: "Filter messages (ID, sender, receiver, …)",
+        placeholder: "Filter messages (ID, producer, sender, …)",
         value: state.messageFilter,
         "data-focus": "messageFilter",
         oninput: (event) => {
@@ -794,7 +1120,7 @@
     ]);
     if (!detail.messages.length) return el("div", {}, [el("div", { class: cls("empty"), text: "No messages in this queue." })]);
 
-    const headers = ["", exclusive ? "Pos." : "#", "Status", "Message ID", "JMS message ID", "In queue since", "Waiting", "Retries", "Next retry", "Due at", "Sender", "Receiver", "Application ID", "Type", "Correlation ID", ""];
+    const headers = ["", exclusive ? "Pos." : "#", "Status", "Message ID", "Produced by", "JMS message ID", "In queue since", "Waiting", "Retries", "Next retry", "Due at", "Sender", "Receiver", "Application ID", "Type", "Correlation ID", ""];
     const body = shown.map(({ message, position }) => {
       const status = messageStatus(message, position, queue, analysis, now);
       const overdue = message.overdueAt && message.overdueAt < now && status !== "overdue";
@@ -807,6 +1133,7 @@
         el("td", { class: cls("num"), text: String(position + 1) }),
         el("td", {}, [chip(status, MESSAGE_LABEL[status]), overdue ? chip("overdue", "Overdue") : null]),
         el("td", { class: cls("mono") }, message.mplId ? el("a", { class: cls("link"), href: monitorLink(message.mplId), target: "_blank", rel: "noopener", title: "Open the message processing log", text: message.mplId }) : ""),
+        el("td", { title: "Integration flow that wrote the message to the queue", text: state.writers[message.mplId]?.flow || "" }),
         el("td", { class: cls("mono"), title: message.jmsId }, el("span", { class: "cpiHelper_copyable " + cls("clip"), text: message.jmsId })),
         el("td", { text: formatTime(message.createdAt) }),
         el("td", { text: message.createdAt ? formatDuration(now - message.createdAt) : "" }),
@@ -832,7 +1159,7 @@
         el(
           "tr",
           {},
-          headers.map((label, index) => el("th", { class: [1, 7].includes(index) ? cls("num") : "", text: label }))
+          headers.map((label, index) => el("th", { class: [1, 8].includes(index) ? cls("num") : "", text: label }))
         )
       ),
       el("tbody", {}, body),
@@ -856,7 +1183,8 @@
     ]);
     if (payload.error) return [header, el("div", { class: cls("empty"), text: `The message could not be downloaded (HTTP ${payload.error.status || "error"}).` })];
     if (!payload.files) return [header, el("div", { class: cls("empty"), text: "Loading message…" })];
-    if (!payload.files.length) return [header, el("div", { class: cls("empty"), text: "The stored message has no content." })];
+    const path = renderPath(payload);
+    if (!payload.files.length) return [header, path, el("div", { class: cls("empty"), text: "The stored message has no content." })];
     const sections = payload.files.map((file, index) => {
       let content;
       if (looksBinary(file.text)) content = el("p", { class: cls("muted"), text: "Binary content, use Download zip." });
@@ -865,7 +1193,43 @@
       else content = el("pre", { class: cls("pre"), text: file.text });
       return el("div", { class: cls("section") }, [el("h5", { text: file.name }), content]);
     });
-    return [header, ...sections];
+    return [header, path, ...sections];
+  }
+
+  // the way of one message: the log of the flow that wrote it to the queue and the logs of the flows that took it
+  // from there. they share the correlation id
+  function renderPath(payload) {
+    const message = payload.message;
+    const title = el("h5", { text: "Message path" });
+    if (!payload.logs) return el("div", { class: cls("section"), "data-part": "path" }, [title, el("p", { class: cls("muted"), text: "Loading message processing logs…" })]);
+    if (!payload.logs.length) return el("div", { class: cls("section"), "data-part": "path" }, [title, el("p", { class: cls("muted"), text: "No message processing log found for this message. Logs are deleted after their retention time." })]);
+    const queue = state.queues.find((entry) => entry.name === message.queue);
+    const consumers = queue ? buildTopology(queue, state.details[queue.name], state.extras[queue.name]).consumers : [];
+    const written = toTime(payload.logs.find((log) => log.MessageGuid === message.mplId)?.LogStart) || message.createdAt || 0;
+    const role = (log) => {
+      if (log.MessageGuid === message.mplId) return chip("eoio", "Producer");
+      if (consumers.some((item) => sameArtifact(item.id, log.IntegrationFlowName) || sameArtifact(item.name, log.IntegrationFlowName))) return chip("eoio", "Consumer");
+      return chip("", (toTime(log.LogStart) || 0) >= written ? "After the queue" : "Before the queue");
+    };
+    const status = (log) => chip({ COMPLETED: "ok", FAILED: "failed", RETRY: "blocked", ESCALATED: "stuck", PROCESSING: "processing" }[log.Status] || "", log.Status || "?");
+    const rows = [...payload.logs]
+      .sort((a, b) => (toTime(a.LogStart) || 0) - (toTime(b.LogStart) || 0))
+      .map((log) =>
+        el("tr", {}, [
+          el("td", {}, role(log)),
+          el("td", { text: log.IntegrationFlowName || "" }),
+          el("td", {}, status(log)),
+          el("td", { text: formatTime(toTime(log.LogStart)) }),
+          el("td", { text: formatTime(toTime(log.LogEnd)) }),
+          el("td", { class: cls("mono") }, el("a", { class: cls("link"), href: monitorLink(log.MessageGuid), target: "_blank", rel: "noopener", title: "Open the message processing log", text: log.MessageGuid })),
+        ])
+      );
+    const head = ["Role", "Integration flow", "Log status", "Start", "End", "Message ID"].map((label) => el("th", { text: label }));
+    return el("div", { class: cls("section"), "data-part": "path" }, [
+      title,
+      el("div", { class: cls("scroll") }, el("table", { class: cls("table") }, [el("thead", {}, el("tr", {}, head)), el("tbody", {}, rows)])),
+      el("p", { class: cls("muted"), text: "Message processing logs with the correlation ID of this message. A consumer log appears once the consuming flow has picked the message up." }),
+    ]);
   }
 
   function ensureStyles() {
@@ -964,12 +1328,12 @@
     metadataVersion: "1.0.0",
     id: "jmsQueueMonitor",
     name: "JMS Queue Monitor (EOIO)",
-    version: "1.0.0",
+    version: "1.1.0",
     author: "TODO: your name", // TODO before a pull request: author and contact of the plugin
     email: "TODO: your email",
     website: "https://github.com/dbeck121/CPI-Helper-Chrome-Extension",
     description:
-      "JMS queues with a focus on exactly once in order (exclusive queues), like the EOIO sequences of the SAP PI/PO message monitor: which queues are blocked, the blocking message with its error, the messages on hold behind it and the stored payload. Cancels the blocking message so that the sequence continues (asks first, needs the administrator role). Only calls the tenant that is open.",
+      "JMS queues with a focus on exactly once in order (exclusive queues), like the EOIO sequences of the SAP PI/PO message monitor: which queues are blocked, the blocking message with its error, the messages on hold behind it and the stored payload. Shows for a queue which integration flows produce its messages and which consume them, with the number of concurrent processes of the JMS sender adapter. Cancels the blocking message so that the sequence continues (asks first, needs the administrator role). Only calls the tenant that is open.",
     settings: {
       stuckMinutes: { text: "No progress after (minutes)", type: "textinput", scope: "browser", placeholder: "15" },
       notify: {
