@@ -1,6 +1,7 @@
 // template = - [header :your header as HTML] [description": "description goes here as HTML] ,... //multiple
 const whats_new_log = `
 - [Info] Warning about look-alikes: other extensions in the stores use the name "CPI Helper" and are not from us. Only install extensions you trust, the source code of the original is open.
+- [Plugin] New JMS Queue Monitor (EOIO) plugin: shows exclusive JMS queues like the EOIO sequences of SAP PI/PO. Which queues are blocked, the blocking message with its error, the messages on hold behind it and the stored payload. It can cancel the blocking message so that the sequence continues, and optionally notifies about newly blocked queues.
 - [Plugin] New Version History plugin: view the version history of an iFlow and revert to an earlier version directly in the editor. Special thanks to Gregor Schütz.
 - [Plugin] New MPL Table Sorter plugin: sort the Monitor Message Processing table by one or more columns. Special thanks to Prem Sai Daggolu.
 - [Plugin] New Create named Groovy script plugin: create a Groovy resource with a name of your choice in the current iFlow. Special thanks to Björn Konzmann.
