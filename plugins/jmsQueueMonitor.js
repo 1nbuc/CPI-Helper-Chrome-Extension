@@ -5,7 +5,9 @@
 (() => {
   const PLUGIN_ID = "jmsQueueMonitor";
   const PREFIX = "jmsQueueMonitor";
-  const MAX_MESSAGES = 2000; // messages loaded per queue
+  const OVERVIEW_TOP = 5; // messages read per exclusive queue to find blocked sequences. reading is slow on a tenant
+  const DETAIL_TOP = 100; // messages read when a queue is opened
+  const MAX_MESSAGES = 2000; // "Load more" raises the number up to this
   const MAX_PAGES = 20; // server side pages followed per queue
   const MAX_ROWS = 500; // rows rendered in the message table
   const MESSAGES_TIMEOUT = 30000; // ms one request for the messages of a queue may take
@@ -30,6 +32,7 @@
     extras: {},
     flows: {},
     logsOneByOne: false,
+    limits: {},
     broker: null,
     selected: null,
     queueFilter: "",
@@ -289,23 +292,23 @@
   }
 
   // $top: a blocked EOIO queue can hold hundreds of thousands of messages. sorted by the time they were stored
-  async function fetchMessages(queue) {
+  async function fetchMessages(queue, top) {
     const path = state.api === "legacy" ? `Queues('${odataKey(queue.name)}')/Messages` : `MessagingQueues('${odataKey(queue.name)}')/MessagingMessages`;
     const withTop = state.messageTop;
     let list;
     try {
-      list = await odataList(path + (withTop ? "?$top=" + MAX_MESSAGES : ""), MAX_MESSAGES, queueBase(), MESSAGES_TIMEOUT);
+      list = await odataList(path + (withTop ? "?$top=" + top : ""), top, queueBase(), MESSAGES_TIMEOUT);
     } catch (error) {
       if (!withTop || error.timeout || ![400, 405, 501].includes(error.status)) throw error;
       state.messageTop = false;
-      list = await odataList(path, MAX_MESSAGES, queueBase(), MESSAGES_TIMEOUT);
+      list = await odataList(path, top, queueBase(), MESSAGES_TIMEOUT);
     }
     const { rows, truncated } = list;
     const messages = rows.map((row) => normalizeMessage(row, queue.name, state.api)).filter((message) => message.jmsId);
     messages.forEach((message, index) => (message.index = index));
     messages.sort((a, b) => (a.createdAt ?? Infinity) - (b.createdAt ?? Infinity) || a.index - b.index);
     const missing = queue.entries - messages.length;
-    return { messages, truncated: truncated || missing > Math.max(2, queue.entries * 0.05) };
+    return { messages, truncated: truncated || missing > Math.max(2, queue.entries * 0.05), top: state.messageTop ? top : Infinity };
   }
 
   const messagePath = (message) =>
@@ -469,7 +472,7 @@
     const details = {};
     const wanted = queues.filter((queue) => (queue.exclusive === true && queue.entries > 0) || alsoLoad.includes(queue.name));
     await mapLimit(wanted, PARALLEL_CALLS, async (queue) => {
-      details[queue.name] = await fetchDetail(queue);
+      details[queue.name] = await fetchDetail(queue, alsoLoad.includes(queue.name) ? detailTop(queue.name) : OVERVIEW_TOP);
       onDetail(queue, details[queue.name]);
     });
     trackHeads(queues, details);
@@ -528,10 +531,18 @@
     }
   }
 
-  async function fetchDetail(queue) {
-    const detail = { messages: null, truncated: false, mpl: null, error: null, loadedAt: Date.now() };
+  const detailTop = (name) => state.limits[name] || DETAIL_TOP;
+
+  // the overview reads only the first messages of a queue. true if opening the queue has to read more
+  function needsMore(queue) {
+    const detail = state.details[queue.name];
+    return !detail || (!detail.error && detail.top < detailTop(queue.name) && detail.messages.length >= detail.top);
+  }
+
+  async function fetchDetail(queue, top) {
+    const detail = { messages: null, truncated: false, mpl: null, error: null, top, loadedAt: Date.now() };
     try {
-      Object.assign(detail, await fetchMessages(queue));
+      Object.assign(detail, await fetchMessages(queue, top));
       if (queue.exclusive === true && detail.messages.length) {
         detail.mpl = await fetchMplInfo(detail.messages[0]).catch(() => null);
         await verifyConsumer(queue, detail);
@@ -682,8 +693,9 @@
         state.selected = first && first.analysis.state !== "empty" ? first.queue.name : null;
       }
       const open = state.queues.find((queue) => queue.name === state.selected);
-      if (open && !state.details[open.name]) {
-        const detail = await fetchDetail(open);
+      if (open && needsMore(open)) {
+        render();
+        const detail = await fetchDetail(open, detailTop(open.name));
         if (run !== state.run) return;
         state.details[open.name] = detail;
         trackHeads([open], state.details);
@@ -704,15 +716,35 @@
     state.payload = null;
     const queue = state.queues.find((entry) => entry.name === name);
     const run = state.run;
-    if (queue && !state.details[name]) {
+    if (queue && needsMore(queue)) {
       render();
-      const detail = await fetchDetail(queue);
+      const detail = await fetchDetail(queue, detailTop(name));
       if (run !== state.run) return;
       state.details[name] = detail;
       trackHeads([queue], state.details);
     }
     render();
     loadSelectedExtras(run);
+  }
+
+  async function loadMore(queue) {
+    const before = detailTop(queue.name);
+    const run = state.run;
+    state.limits[queue.name] = Math.min(MAX_MESSAGES, before * 5);
+    state.loading = true;
+    render();
+    const detail = await fetchDetail(queue, detailTop(queue.name));
+    if (run !== state.run) return;
+    state.loading = false;
+    if (detail.error) {
+      state.limits[queue.name] = before;
+      showToast(`${detailTop(queue.name) * 5} messages could not be loaded (${detail.error.timeout ? "no answer in time" : "HTTP " + (detail.error.status || "error")}).`, "JMS Queue Monitor", "error");
+    } else {
+      state.details[queue.name] = detail;
+      trackHeads([queue], state.details);
+    }
+    render();
+    if (!detail.error) loadSelectedExtras(run, true);
   }
 
   // error text, Where-Used, producers and deployment status: only for the queue that is open
@@ -928,7 +960,7 @@
     }
     if (queue.exclusive === true && detail.mpl?.unrelated && analysis.state !== "blocked")
       say("", `A log with the same correlation ID is in status RETRY in ${detail.mpl.unrelated.IntegrationFlowName}. That flow does not use this queue, so it is not counted as blocking it.`, true);
-    if (detail.truncated) say("", `Only ${detail.messages.length} of ${queue.entries} messages are loaded. If the tenant does not return them in queue order, the first message shown is not the first of the queue.`, true);
+    if (detail.truncated) say("", `The first ${detail.messages.length} of ${queue.entries} messages are loaded. If the tenant does not return them in queue order, the first message shown is not the first of the queue.`, true);
     const kind = queue.exclusive === true || analysis.state === "errors" ? analysis.state : "";
     return box(kind, [...lines, actions.length ? el("div", { class: cls("bar") }, actions) : null], { "data-part": "banner" });
   }
@@ -964,6 +996,9 @@
       el("div", { class: "ui small input" }, search),
       el("span", { class: cls("muted"), text: matching.length === detail.messages.length ? plural(detail.messages.length, "message") : `${matching.length} of ${detail.messages.length} messages` }),
       el("span", { class: cls("grow") }),
+      detail.messages.length < queue.entries && detail.messages.length >= detail.top && detail.top < MAX_MESSAGES
+        ? button("Load more", () => loadMore(queue), { class: "basic", title: `Read the first ${Math.min(MAX_MESSAGES, detail.top * 5)} messages of the queue. Can take long on a big queue` })
+        : null,
       button(`Delete selected (${selected.length})…`, () => deleteMessages(queue, selected, analysis), { class: "negative", disabled: !selected.length }),
     ]);
     const headers = ["", exclusive ? "Pos." : "#", "Status", "Message ID", "Produced by", "JMS message ID", "In queue since", "Waiting", "Retries", "Next retry", "Due at", "Sender", "Receiver", "Application ID", "Type", "Correlation ID", ""];
@@ -1080,7 +1115,7 @@
     const minutes = Number(settings?.[PLUGIN_ID + "---stuckMinutes"]);
     state.stuckMinutes = Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_STUCK_MINUTES;
     ensureStyles();
-    Object.assign(state, { queueFilter: "", messageFilter: "", onlyEoio: false, onlyProblems: false, checked: {}, payload: null, loadError: null });
+    Object.assign(state, { queueFilter: "", messageFilter: "", onlyEoio: false, onlyProblems: false, checked: {}, payload: null, loadError: null, limits: {} });
     state.root = buildRoot();
     await pluginHelper.functions.popup(state.root, "JMS Queue Monitor", { fullscreen: true });
     await refresh();
@@ -1091,9 +1126,8 @@
     id: "jmsQueueMonitor",
     name: "JMS Queue Monitor (EOIO)",
     version: "1.1.0",
-    author: "TODO: your name", // TODO before a pull request: author and contact of the plugin
-    email: "TODO: your email",
-    website: "https://github.com/dbeck121/CPI-Helper-Chrome-Extension",
+    author: "Contriboot GmbH",
+    website: "https://contriboot.de",
     description:
       "JMS queues with a focus on exactly once in order (exclusive queues), like the EOIO sequences of the SAP PI/PO message monitor: which queues are blocked, the blocking message with its error, the messages on hold behind it and the stored payload. Shows for a queue which integration flows produce its messages and which other deployed flows use it. Cancels the blocking message so that the sequence continues (asks first, needs the administrator role). Only calls the tenant that is open.",
     settings: {
